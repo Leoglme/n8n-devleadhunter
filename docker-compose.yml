@@ -1,0 +1,46 @@
+version: "3.9"
+
+services:
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: n8n-devleadhunter
+    restart: unless-stopped
+    networks:
+      - dibodev-search
+    ports:
+      # Hôte 5679 ; n8n écoute en 5679 dans le conteneur (n8n-location reste typiquement sur 5678 côté hôte).
+      - "5679:5679"
+    env_file:
+      - .env
+    environment:
+      # UI sur 5679 ; le Task Broker a le défaut 5679 (doc n8n) → conflit sans variable explicite.
+      - N8N_PORT=5679
+      - N8N_RUNNERS_BROKER_PORT=5680
+      # Node Code (ex. search_candidates : plusieurs HTTP SearXNG + pauses 2–4s) — défaut n8n 300s trop court
+      - N8N_RUNNERS_TASK_TIMEOUT=${N8N_RUNNERS_TASK_TIMEOUT:-900}
+      - N8N_PROTOCOL=${N8N_PROTOCOL:-http}
+      - N8N_HOST=${N8N_HOST:-localhost}
+      - N8N_EDITOR_BASE_URL=${N8N_EDITOR_BASE_URL:-http://localhost:5679}
+      - N8N_API_BASE_URL=${N8N_API_BASE_URL:-http://localhost:5679}
+
+      - GENERIC_TIMEZONE=Europe/Paris
+      - N8N_BLOCK_ENV_ACCESS_IN_NODE=false
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - SEARXNG_SEARCH_URL=${SEARXNG_SEARCH_URL:-http://searxng:8080/search}
+      - SEARXNG_ENGINES=${SEARXNG_ENGINES:-brave,bing,mojeek,startpage}
+
+    volumes:
+      - n8n_devleadhunter_data:/home/node/.n8n
+      - ./workflows:/workflows:ro
+      - ./docker-entrypoint.sh:/docker-entrypoint.sh:ro
+
+    entrypoint: ["/bin/sh", "/docker-entrypoint.sh"]
+
+volumes:
+  n8n_devleadhunter_data:
+
+networks:
+  default:
+    name: n8n-devleadhunter-network
+  dibodev-search:
+    external: true

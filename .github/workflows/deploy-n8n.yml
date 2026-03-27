@@ -1,0 +1,71 @@
+name: 🚀 Deploy n8n to VPS
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  deploy-n8n:
+    name: 📦 Build & Deploy n8n
+    runs-on: ubuntu-latest
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+    steps:
+      - name: 📥 Checkout repository
+        uses: actions/checkout@v4
+
+      - name: 🔐 Create .env from GitHub Secrets
+        run: |
+          cat << 'ENVFILE' > .env
+          N8N_ENCRYPTION_KEY=${{ secrets.N8N_ENCRYPTION_KEY }}
+          N8N_PROTOCOL=https
+          N8N_HOST=n8n-devleadhunter.dibodev.fr
+          N8N_EDITOR_BASE_URL=https://n8n-devleadhunter.dibodev.fr
+          N8N_API_BASE_URL=https://n8n-devleadhunter.dibodev.fr
+          ENVFILE
+
+      - name: 📤 Sync project files to VPS
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          port: ${{ secrets.SSH_PORT }}
+          username: ${{ secrets.SSH_USERNAME }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          source: "docker-compose.yml,docker-entrypoint.sh,workflows/,.env"
+          target: /var/www/n8n-devleadhunter.dibodev.fr/html
+          overwrite: true
+
+      - name: 🐳 Deploy n8n with Docker Compose
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          port: ${{ secrets.SSH_PORT }}
+          username: ${{ secrets.SSH_USERNAME }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script: |
+            set -e
+
+            cd /var/www/n8n-devleadhunter.dibodev.fr/html
+
+            if ! command -v docker &> /dev/null; then
+              echo "Docker non installé, installation..."
+              curl -fsSL https://get.docker.com | sh
+              sudo usermod -aG docker $USER || true
+            fi
+
+            if ! docker compose version &> /dev/null; then
+              echo "⚠️ docker compose (plugin) non disponible. Vérifie l'installation Docker si ça échoue."
+            fi
+
+            docker compose pull n8n || true
+            docker compose up -d n8n
+
+            docker compose ps
+
+            # Import workflow métier : à activer quand workflows/prospects.json (ou autre) sera versionné.
+            # echo "Import du workflow..."
+            # sleep 5
+            # docker compose exec -T n8n n8n import:workflow --input=/workflows/prospects.json
