@@ -4,8 +4,16 @@ N8N_DATA="/home/node/.n8n"
 WORKFLOW_FILE="/workflows/prospects.json"
 FLAG_FILE="${N8N_DATA}/.workflow_imported"
 
+run_serpapi_cred_import() {
+  if [ -f /scripts/docker/inject-serpapi-credentials.mjs ]; then
+    echo "[n8n-devleadhunter] Import / mise à jour des credentials SerpAPI (variables SERPAPI_KEY_*)..."
+    node /scripts/docker/inject-serpapi-credentials.mjs || echo "[n8n-devleadhunter] Avertissement: import credentials SerpAPI ignoré ou échoué (DB pas prête ?)."
+  fi
+}
+
 if [ -f "$FLAG_FILE" ]; then
   echo "[n8n-devleadhunter] Redémarrage (workflow déjà importé). Démarrage de n8n..."
+  run_serpapi_cred_import
   exec n8n start
 fi
 
@@ -28,6 +36,7 @@ if [ ! -f "$WORKFLOW_FILE" ]; then
   kill -TERM $N8N_PID 2>/dev/null || true
   wait $N8N_PID 2>/dev/null || true
   sleep 2
+  run_serpapi_cred_import
   exec n8n start
 fi
 
@@ -66,4 +75,5 @@ else
   sleep 2
 fi
 
+run_serpapi_cred_import
 exec n8n start

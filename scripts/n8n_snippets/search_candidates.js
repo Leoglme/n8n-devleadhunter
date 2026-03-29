@@ -8,7 +8,7 @@ const item = $input.item.json;
 const SEARCH_CANDIDATES_VERSION = 12;
 const DEFAULT_SEARXNG_URL = 'http://searxng:8080/search';
 /** Moteurs SearXNG par requête (CSV) — surcharger avec SEARXNG_ENGINES. */
-const DEFAULT_SEARXNG_ENGINES = 'brave,bing,mojeek,startpage';
+const DEFAULT_SEARXNG_ENGINES = 'brave,bing,mojeek,startpage,presearch';
 
 function normalizeBrandStrict(s) {
   if (!s || typeof s !== 'string') return '';

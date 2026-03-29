@@ -27,11 +27,15 @@ services:
       - N8N_BLOCK_ENV_ACCESS_IN_NODE=false
       - GROQ_API_KEY=${GROQ_API_KEY:-}
       - SEARXNG_SEARCH_URL=${SEARXNG_SEARCH_URL:-http://searxng:8080/search}
-      - SEARXNG_ENGINES=${SEARXNG_ENGINES:-brave,bing,mojeek,startpage}
+      - SEARXNG_ENGINES=${SEARXNG_ENGINES:-brave,bing,mojeek,startpage,presearch}
+      # SerpAPI Google Lens (2 comptes : bascule si 401/403/429 ou erreur clé)
+      - SERPAPI_KEY_PRIMARY=${SERPAPI_KEY_PRIMARY:-}
+      - SERPAPI_KEY_SECONDARY=${SERPAPI_KEY_SECONDARY:-}
 
     volumes:
       - n8n_devleadhunter_data:/home/node/.n8n
       - ./workflows:/workflows:ro
+      - ./scripts:/scripts:ro
       - ./docker-entrypoint.sh:/docker-entrypoint.sh:ro
 
     entrypoint: ["/bin/sh", "/docker-entrypoint.sh"]

@@ -1,13 +1,19 @@
 /**
- * Lit scripts/n8n_snippets/enrich_candidate.js et met à jour le nœud Code « enrich_candidate »
- * dans workflows/scrape_lbf_missions.json. Exécuter : node scripts/inject_enrich_candidate.mjs
+ * Assemble les fragments enrich_candidate puis met à jour le nœud Code « enrich_candidate »
+ * dans workflows/scrape_lbf_missions.json.
+ * Exécuter : node scripts/inject_enrich_candidate.mjs
  */
 import fs from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
+import { spawnSync } from 'child_process';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = join(__dirname, '..');
+const bundleScript = join(root, 'scripts', 'bundle_enrich_candidate.mjs');
+const bundle = spawnSync(process.execPath, [bundleScript], { stdio: 'inherit', cwd: root });
+if (bundle.status !== 0) process.exit(bundle.status || 1);
+
 const snippetPath = join(root, 'scripts', 'n8n_snippets', 'enrich_candidate.js');
 const scrapePath = join(root, 'workflows', 'scrape_lbf_missions.json');
 

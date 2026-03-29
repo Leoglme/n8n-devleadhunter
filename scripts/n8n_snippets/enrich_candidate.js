@@ -1,13 +1,19 @@
+// enrich_candidate.js — généré par scripts/bundle_enrich_candidate.mjs
+// Éditer les fichiers dans scripts/n8n_snippets/enrich_candidate_parts/ puis relancer le bundle.
+
 /**
- * enrich_candidate — V19 : préférence home vs pages légales, scrape contacts élargi, entités HTML pour emails.
- * Entrée : sortie de search_candidates (1 item / mission).
+ * Fragment 01/07 — Constantes, URL/host, résolution site officiel (SearX + score + probe HTTP).
+ * Fichier assemblé : voir scripts/bundle_enrich_candidate.mjs
+ *
+ * enrich_candidate — V28 : slug LI item prioritaire si aligné graine mission et Malt hors-sujet (SOBRI'O + Malt club).
+ * Entrée : sortie de search_candidates (+ serpapi_google_lens_* si présent).
  */
 const item = $input.item.json;
 
-const ENRICH_CANDIDATE_VERSION = 19;
+const ENRICH_CANDIDATE_VERSION = 29;
 const MAX_POST_SEARCH_CONTACT_INTENT_QUERIES = 8;
 const DEFAULT_SEARXNG_URL = 'http://searxng:8080/search';
-const DEFAULT_SEARXNG_ENGINES = 'brave,bing,mojeek,startpage';
+const DEFAULT_SEARXNG_ENGINES = 'brave,bing,mojeek,startpage,presearch';
 const MAX_ENRICH_QUERIES = 14;
 const MAX_CONTACT_DISCOVERY_QUERIES = 12;
 const MAX_CONTACT_GAP_FILL_QUERIES = 8;
@@ -414,6 +420,7 @@ function scoreOfficialWebsiteCandidate(params) {
   const title = String(params.title || '');
   const snippet = String(params.snippet || params.content || '');
   const companyName = String(params.companyName || '');
+  const lensCompany = String(params.lensCompanyNameGuess || '').trim();
   const liSlug =
     params.linkedinSlug != null && String(params.linkedinSlug).trim()
       ? String(params.linkedinSlug).trim().toLowerCase()
@@ -440,16 +447,21 @@ function scoreOfficialWebsiteCandidate(params) {
   const hCompact = h.replace(/[^a-z0-9]/g, '');
   if (brand.length >= 3 && hCompact.includes(brand)) s += 100;
 
+  const slugDm = liSlug ? scoreDomainMatch(h, liSlug) : 0;
   if (liSlug) {
-    const dm = scoreDomainMatch(h, liSlug);
-    if (dm >= 40) s += 40;
-    else if (dm >= 25) s += 25;
+    if (slugDm >= 40) s += 40;
+    else if (slugDm >= 25) s += 25;
+  }
+
+  const maltEmployer = String(params.maltExperienceCompanyPrimary || '').trim();
+  if (maltEmployer && liSlug) {
+    const mCo = normalizeName(maltEmployer.replace(/\s+/g, ''));
+    if (mCo.length >= 4 && hCompact.includes(mCo) && slugDm >= 25) s += 34;
   }
 
   const hLabels = h.replace(/^www\./, '').split('.');
   const primaryLabel = (hLabels[0] || '').trim();
   const primaryCompact = primaryLabel.replace(/[^a-z0-9]/g, '');
-  const slugDm = liSlug ? scoreDomainMatch(h, liSlug) : 0;
   if (brand.length >= 4 && primaryCompact.includes(brand) && primaryCompact !== brand) {
     const looksLikeSlug =
       primaryLabel === liSlug ||
@@ -461,12 +473,27 @@ function scoreOfficialWebsiteCandidate(params) {
   const tld = h.split('.').pop() || '';
   if (tld === 'com' || tld === 'fr') s += 25;
   else if (tld === 'io') s += 15;
+  else if (tld === 'ac' && slugDm >= 40) s += 22;
 
   if (companyName && (isNameMatch(companyName, title) || isNameMatch(companyName, snippet))) s += 20;
 
   if (brand.length >= 4 && !hCompact.includes(brand)) {
-    const dm2 = liSlug ? scoreDomainMatch(h, liSlug) : 0;
-    if (dm2 < 35) s -= 55;
+    if (slugDm < 35) s -= 55;
+  }
+
+  if (lensCompany.length >= 3) {
+    const lc = normalizeName(lensCompany.replace(/\s+/g, ''));
+    if (lc.length >= 4 && hCompact.includes(lc)) s += 55;
+    const lparts = normalizeText(lensCompany)
+      .split(/\s+/)
+      .map((x) => normalizeName(x))
+      .filter((x) => x.length >= 3);
+    let hits = 0;
+    for (const p of lparts) {
+      if (hCompact.includes(p)) hits++;
+    }
+    if (lparts.length >= 2 && hits >= 2) s += 42;
+    else if (hits >= 1) s += 30;
   }
 
   s += officialWebsitePathScoreAdjust(url);
@@ -546,6 +573,7 @@ function fallbackLinkedinCompanyUrlFromSearchItem(m) {
  */
 async function resolveOfficialWebsiteFull(httpRequest, scoredRows, ctx) {
   const companyName = String(ctx.companyName || ctx.seedName || '');
+  const maltCo = String(ctx.maltExperienceCompanyPrimary || '').trim();
   const liSlug = String(ctx.linkedinSlug || '').trim().toLowerCase();
   const liUrl =
     pickLinkedinCompanyUrlFromScored(scoredRows) ||
@@ -588,6 +616,7 @@ async function resolveOfficialWebsiteFull(httpRequest, scoredRows, ctx) {
         companyName,
         linkedinSlug: liSlug,
         linkedinCompanyUrl: liUrl,
+        maltExperienceCompanyPrimary: maltCo,
       });
       const scNext = scoreOfficialWebsiteCandidate({
         url: next.url,
@@ -596,6 +625,7 @@ async function resolveOfficialWebsiteFull(httpRequest, scoredRows, ctx) {
         companyName,
         linkedinSlug: liSlug,
         linkedinCompanyUrl: liUrl,
+        maltExperienceCompanyPrimary: maltCo,
       });
       if (scNext > scPrev) byHost.set(host, next);
       else if (scNext === scPrev && officialPathTieBreakPreferFirst(next.url, prev.url) < 0) byHost.set(host, next);
@@ -613,6 +643,7 @@ async function resolveOfficialWebsiteFull(httpRequest, scoredRows, ctx) {
       companyName,
       linkedinSlug: liSlug,
       linkedinCompanyUrl: liUrl,
+      maltExperienceCompanyPrimary: maltCo,
     });
     debug.candidates.push({ url: rec.url, score: sc, source: 'candidate_search_scored' });
     if (sc > bestSc) {
@@ -631,6 +662,7 @@ async function resolveOfficialWebsiteFull(httpRequest, scoredRows, ctx) {
         companyName,
         linkedinSlug: liSlug,
         linkedinCompanyUrl: liUrl,
+        maltExperienceCompanyPrimary: maltCo,
       }) + 5;
     debug.candidates.push({ url: syncOld.website, score: sc2, source: 'legacy_aggregate' });
     if (sc2 > bestSc) {
@@ -655,6 +687,7 @@ async function resolveOfficialWebsiteFull(httpRequest, scoredRows, ctx) {
           companyName,
           linkedinSlug: liSlug,
           linkedinCompanyUrl: liUrl,
+          maltExperienceCompanyPrimary: maltCo,
         }) + 22;
       const hProbe = hostFromUrl(scoreUrl) || hLenient;
       if (hProbe && liSlug && scoreDomainMatch(hProbe, liSlug) >= 40) sc3 = Math.max(sc3, 95);
@@ -752,6 +785,185 @@ function scoreResult(result, candidateName, ctx) {
   if (isSeriousDirectory(h)) score -= 1;
   return score;
 }
+
+// --- Fragment 01b — Profil public LBF /freelance/{prénom}{initiale} (bio IG + site) ---
+// Ex. Célia F. → https://www.lesbonsfreelances.com/freelance/celiaf (voir docs/how_to_find_prospect_infos.md)
+
+const LBF_PUBLIC_ORIGIN = 'https://www.lesbonsfreelances.com';
+
+function lbfAsciiSlugPart(s) {
+  return String(s || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '')
+    .trim();
+}
+
+/**
+ * @param {Record<string, unknown>} item
+ * @returns {string} ex. celiaf
+ */
+function buildLbfFreelanceProfileSlug(item) {
+  const fn = normalizeQueryValue(
+    /** @type {{ merged_author_first_name?: string, author_first_name?: string }} */ (item).merged_author_first_name ||
+      item.author_first_name ||
+      '',
+  );
+  const li = String(
+    /** @type {{ merged_author_last_initial?: string, author_last_initial?: string }} */ (item).merged_author_last_initial ||
+      item.author_last_initial ||
+      '',
+  )
+    .trim()
+    .charAt(0);
+  const first = lbfAsciiSlugPart(fn);
+  if (first.length < 2 || !/[a-z]/i.test(li)) return '';
+  return first + li.toLowerCase();
+}
+
+function lbfStripHtmlToText(html) {
+  return String(html || '')
+    .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** Ellipses / typo fréquente ecelctic → eclectic */
+function lbfNormalizeBioDomainChunk(s) {
+  let x = String(s || '')
+    .trim()
+    .replace(/\s*\.\.\.\s*/g, '.')
+    .replace(/\.{2,}/g, '.');
+  x = x.replace(/ecelctic/gi, 'eclectic');
+  return x.replace(/[^a-z0-9.-]/gi, '');
+}
+
+function extractLbfInstagramHandles(text) {
+  const t = String(text || '');
+  const out = [];
+  const seen = new Set();
+  const reLabel = /instagram\s*:\s*@?([a-z0-9._]{2,30})/gi;
+  let m;
+  while ((m = reLabel.exec(t))) {
+    const h = m[1].toLowerCase();
+    if (!seen.has(h)) {
+      seen.add(h);
+      out.push(h);
+    }
+  }
+  return out.slice(0, 10);
+}
+
+/**
+ * @param {string} text texte page (déjà strip HTML)
+ * @returns {string[]}
+ */
+function extractLbfWebsiteUrlsFromBio(text) {
+  const t = String(text || '');
+  const urls = [];
+  const seen = new Set();
+
+  function pushCanonFromHost(hostRaw) {
+    let host = String(hostRaw || '')
+      .replace(/^www\./i, '')
+      .toLowerCase()
+      .trim();
+    if (!host || host.length < 5 || !host.includes('.')) return;
+    if (
+      /lesbonsfreelances|facebook\.com|instagram\.com|linkedin\.com|twitter\.com|x\.com|goog\.|google\./i.test(
+        host,
+      )
+    )
+      return;
+    if (seen.has(host)) return;
+    seen.add(host);
+    const u = sanitizeUrlString('https://' + host + '/');
+    if (u) urls.push(u);
+  }
+
+  const reHttp = /https?:\/\/[^\s<)"']+/gi;
+  let m;
+  while ((m = reHttp.exec(t))) {
+    let u = m[0].replace(/[),.;]+$/g, '');
+    const h = extractHostnameLenient(u) || hostFromUrl(u);
+    if (h) pushCanonFromHost(h);
+  }
+
+  const reLine = /(?:siteweb|site\s*web|website)\s*:\s*([^\n]+)/gi;
+  while ((m = reLine.exec(t))) {
+    const chunk = lbfNormalizeBioDomainChunk(m[1]);
+    if (!chunk || !chunk.includes('.')) continue;
+    const firstTok = chunk.split(/\s/)[0];
+    const withProto = /^https?:\/\//i.test(firstTok) ? firstTok : 'https://' + firstTok;
+    const h = extractHostnameLenient(withProto) || hostFromUrl(withProto);
+    if (h) pushCanonFromHost(h);
+  }
+
+  return urls.slice(0, 6);
+}
+
+/**
+ * @param {import('n8n-workflow').IHttpRequestHelper} httpRequest
+ * @param {Record<string, unknown>} item
+ */
+async function fetchLbfFreelanceProfileSignals(httpRequest, item) {
+  const slug = buildLbfFreelanceProfileSlug(item);
+  const base = {
+    lbf_freelance_profile_slug: slug || null,
+    lbf_freelance_profile_url: null,
+    lbf_freelance_profile_http_status: null,
+    lbf_freelance_profile_ok: false,
+    lbf_freelance_instagram_handles: [],
+    lbf_freelance_website_candidates: [],
+    lbf_freelance_bio_text: null,
+    lbf_freelance_error: null,
+  };
+  if (!slug) return base;
+
+  const url = LBF_PUBLIC_ORIGIN + '/freelance/' + encodeURIComponent(slug);
+  base.lbf_freelance_profile_url = url;
+
+  try {
+    const res = await httpRequest({
+      method: 'GET',
+      url,
+      timeout: 15000,
+      returnFullResponse: true,
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      },
+    });
+    const code = Number(res.statusCode != null ? res.statusCode : res.status != null ? res.status : 0);
+    base.lbf_freelance_profile_http_status = code;
+    const bodyRaw = res && res.body != null ? res.body : '';
+    const html = typeof bodyRaw === 'string' ? bodyRaw : String(bodyRaw || '');
+    if (code !== 200 || !html) {
+      base.lbf_freelance_error = code ? 'http_' + code : 'empty_body';
+      return base;
+    }
+
+    const text = lbfStripHtmlToText(html);
+    const chunk = text.length > 14000 ? text.slice(0, 14000) : text;
+    base.lbf_freelance_bio_text = chunk.slice(0, 2800);
+
+    base.lbf_freelance_instagram_handles = extractLbfInstagramHandles(chunk);
+    base.lbf_freelance_website_candidates = extractLbfWebsiteUrlsFromBio(chunk);
+    base.lbf_freelance_profile_ok =
+      base.lbf_freelance_instagram_handles.length > 0 ||
+      base.lbf_freelance_website_candidates.length > 0 ||
+      chunk.length > 400;
+  } catch (e) {
+    base.lbf_freelance_error = String(/** @type {{ message?: string }} */ (e).message || e).slice(0, 220);
+  }
+  return base;
+}
+
+// --- Fragment 02/07 — Parsing Searx, bruit / plateformes, typage des sources, LinkedIn & requêtes fortes ---
 
 const PLATFORM_HOST_FRAGMENTS = [
   'youtube.com',
@@ -1027,6 +1239,18 @@ function bestEnrichmentSourceRejectedAsNoise(source, ctx, domainHostCounts) {
     const hCompact = hf.replace(/[^a-z0-9]/g, '');
     if (companyNorm.length >= 3 && hCompact.includes(companyNorm)) return true;
     if (slug && scoreDomainMatch(host, slug) >= 40) return true;
+    const lensCo = ctx ? String(/** @type {{ lensCompanyNameGuess?: string }} */ (ctx).lensCompanyNameGuess || '').trim() : '';
+    if (lensCo.length >= 3) {
+      const lparts = normalizeText(lensCo)
+        .split(/\s+/)
+        .map((x) => normalizeName(x))
+        .filter((x) => x.length >= 3);
+      for (const p of lparts) {
+        if (p.length >= 3 && hCompact.includes(p)) return true;
+      }
+      const lc = normalizeName(lensCo.replace(/\s+/g, ''));
+      if (lc.length >= 4 && hCompact.includes(lc)) return true;
+    }
     if (hostCountMap && typeof hostCountMap === 'object') {
       const k = fold(host);
       if (Number(hostCountMap[k] || 0) >= 2) return true;
@@ -1071,6 +1295,18 @@ function isLinkedinCompanyUrl(url) {
 
 function isLinkedinPersonUrl(url) {
   return /linkedin\.com\/in\//i.test(String(url || ''));
+}
+
+/** Compare deux URLs profil /in/… (ignore hôte www vs fr). */
+function normalizeLinkedinPersonPath(url) {
+  const u = String(url || '').toLowerCase();
+  const m = u.match(/linkedin\.com\/in\/([^/?#]+)/i);
+  if (!m) return '';
+  try {
+    return decodeURIComponent(m[1]).toLowerCase().replace(/\/+$/, '');
+  } catch (_) {
+    return String(m[1]).toLowerCase().replace(/\/+$/, '');
+  }
 }
 
 /**
@@ -1126,6 +1362,150 @@ function collectLinkedinCompanySlugsFromItem(m) {
 function getPrimaryLinkedinCompanySlug(m) {
   const slugs = collectLinkedinCompanySlugsFromItem(m);
   return slugs[0] || '';
+}
+
+/** Bonus si la ligne SERP mentionne le nom employeur Malt (réduit toolkit-inc vs toolkit-app). */
+function linkedinSlugRowEmployerBonus(row, maltFold) {
+  if (!maltFold || !row || typeof row !== 'object') return 0;
+  const ro = /** @type {Record<string, unknown>} */ (row);
+  const blob = fold(
+    String(ro.title || '') +
+      ' ' +
+      String(ro.content || ro.description || ro.snippet || ''),
+  );
+  return blob.includes(maltFold) ? 38 : 0;
+}
+
+/**
+ * @param {string} slug
+ * @param {string} empCompact normalizeName(marque)
+ */
+function slugEmployerAlignmentScore(slug, empCompact) {
+  if (!empCompact || empCompact.length < 3) return 0;
+  const s = slug.toLowerCase().replace(/-/g, '');
+  if (s === empCompact) return 200;
+  if (s.startsWith(empCompact) && s.length <= empCompact.length + 10) return 145;
+  if (s.includes(empCompact)) return 96;
+  const head = normalizeName((slug.split('-')[0] || '').replace(/\s+/g, ''));
+  if (head === empCompact) return 78;
+  return 0;
+}
+
+/** Préfère -app / -io quand la marque matche (startup produit) ; pénalise -inc / -corp homonymes. */
+function maltLinkedinSlugSuffixBonus(slug, empCompact) {
+  if (!empCompact || empCompact.length < 3) return 0;
+  const compact = slug.toLowerCase().replace(/-/g, '');
+  if (!compact.includes(empCompact)) return 0;
+  const parts = slug.toLowerCase().split('-').filter(Boolean);
+  if (parts.length < 2) return 0;
+  const last = parts[parts.length - 1];
+  if (last === 'app' || last === 'io' || last === 'ai') return 14;
+  if (last === 'inc' || last === 'corp' || last === 'ltd' || last === 'hq') return -10;
+  return 0;
+}
+
+/**
+ * Slug société LinkedIn pour le merge / résolution site.
+ * Sans Malt (employeur court) : même ordre qu’avant (item → scored → SearX).
+ * Avec malt_experience_company_primary : tous les slugs /company/ collectés, meilleur alignement marque + ligne SERP + suffixe.
+ * @param {Record<string, unknown>} item
+ * @param {unknown[]} searxRows
+ * @returns {string}
+ */
+function linkedinCompanySlugForEnrichMergeCtx(item, searxRows) {
+  const maltCo = String(item.malt_experience_company_primary || '').trim();
+  const empCompact = maltCo ? normalizeName(maltCo.replace(/\s+/g, '')) : '';
+  const maltFold = maltCo.length >= 2 ? fold(maltCo) : '';
+
+  if (!empCompact || empCompact.length < 3) {
+    const fromItem = getPrimaryLinkedinCompanySlug(item);
+    if (fromItem) return fromItem;
+    const scored = Array.isArray(item.candidate_search_scored) ? item.candidate_search_scored : [];
+    for (const r of scored) {
+      if (!r || typeof r !== 'object') continue;
+      const row = /** @type {Record<string, unknown>} */ (r);
+      const u = String(row.url || row.candidate_source_url || row.candidate_website || '').trim();
+      const slug = extractCompanySlugFromLinkedIn(u);
+      if (slug) return slug;
+    }
+    const rows = Array.isArray(searxRows) ? searxRows : [];
+    for (const r of rows) {
+      if (!r || typeof r !== 'object') continue;
+      const row = /** @type {Record<string, unknown>} */ (r);
+      const u = String(row.url || '').trim();
+      const slug = extractCompanySlugFromLinkedIn(u);
+      if (slug) return slug;
+    }
+    return '';
+  }
+
+  /** @type {Map<string, { firstIdx: number, rowBonus: number }>} */
+  const acc = new Map();
+  let seq = 0;
+  function note(slug, row) {
+    const s = String(slug || '')
+      .trim()
+      .toLowerCase()
+      .replace(/\/+$/, '');
+    if (!s) return;
+    const rb = linkedinSlugRowEmployerBonus(row, maltFold);
+    const prev = acc.get(s);
+    if (!prev) acc.set(s, { firstIdx: seq++, rowBonus: rb });
+    else prev.rowBonus = Math.max(prev.rowBonus, rb);
+  }
+
+  for (const s of collectLinkedinCompanySlugsFromItem(item)) note(s, null);
+  const scored = Array.isArray(item.candidate_search_scored) ? item.candidate_search_scored : [];
+  for (const r of scored) {
+    if (!r || typeof r !== 'object') continue;
+    const row = /** @type {Record<string, unknown>} */ (r);
+    const u = String(row.url || row.candidate_source_url || row.candidate_website || '').trim();
+    note(extractCompanySlugFromLinkedIn(u), row);
+  }
+  const rows = Array.isArray(searxRows) ? searxRows : [];
+  for (const r of rows) {
+    if (!r || typeof r !== 'object') continue;
+    const row = /** @type {Record<string, unknown>} */ (r);
+    const u = String(row.url || '').trim();
+    note(extractCompanySlugFromLinkedIn(u), row);
+  }
+
+  if (acc.size === 0) return '';
+
+  let bestSlug = '';
+  let bestScore = -1e9;
+  for (const slug of acc.keys()) {
+    const inf = /** @type {{ firstIdx: number, rowBonus: number }} */ (acc.get(slug));
+    const total =
+      slugEmployerAlignmentScore(slug, empCompact) +
+      maltLinkedinSlugSuffixBonus(slug, empCompact) +
+      inf.rowBonus +
+      (500 - inf.firstIdx) * 1e-6;
+    if (total > bestScore) {
+      bestScore = total;
+      bestSlug = slug;
+    }
+  }
+
+  /** Graine mission (SOBRI'O, …) : si le 1er slug LI de l’item colle à la marche et Malt pointe ailleurs (club, autre job), garder l’item — évite vannes-… qui casse sobrio-innov.com. */
+  const itemPrimary = getPrimaryLinkedinCompanySlug(item);
+  if (itemPrimary && bestSlug && itemPrimary !== bestSlug) {
+    const seedPick = pickEnrichmentSeed(item);
+    const seedRaw = String(seedPick.seed_name || '').trim();
+    const seedBrand = seedRaw ? normalizeName(normalizeBrand(seedRaw)) : '';
+    if (seedBrand.length >= 3) {
+      const itemSeedSc = slugEmployerAlignmentScore(itemPrimary, seedBrand);
+      const maltSlugSc = slugEmployerAlignmentScore(bestSlug, seedBrand);
+      const itemMaltSc = empCompact.length >= 4 ? slugEmployerAlignmentScore(itemPrimary, empCompact) : 0;
+      const bestMaltSc = empCompact.length >= 4 ? slugEmployerAlignmentScore(bestSlug, empCompact) : 0;
+      if (itemSeedSc >= 96) {
+        if (maltSlugSc < 50) return itemPrimary;
+        if (maltSlugSc < 80 && bestMaltSc > itemMaltSc + 15) return itemPrimary;
+      }
+    }
+  }
+
+  return bestSlug;
 }
 
 /**
@@ -1202,6 +1582,21 @@ function scoreDomainMatch(domain, slug) {
   if (label.includes(s) || label.replace(/-/g, '') === sCompact) return 50;
   const parts = s.split(/[-\s]+/).filter((p) => p.length >= 3);
   if (parts.length >= 2 && parts.every((p) => label.includes(p))) return 45;
+
+  /** Slug LinkedIn du type « toolkit-app » ↔ label « toolkit » sur toolkit.ac */
+  const slugPieces = s.split(/[-_]+/).filter((p) => p.length > 0);
+  if (slugPieces.length >= 2) {
+    const suffix = slugPieces[slugPieces.length - 1] || '';
+    if (/^(app|hq|io|ai|lab|dev|tech)$/i.test(suffix)) {
+      const base = slugPieces.slice(0, -1).join('-');
+      if (base.length >= 4) {
+        const baseCompact = base.replace(/-/g, '');
+        const lab = label.replace(/-/g, '');
+        if (lab === baseCompact || lab === base) return 48;
+      }
+    }
+  }
+
   return 0;
 }
 
@@ -1264,6 +1659,35 @@ function officialWebsiteOsintScore(r, ctx) {
   const liSlug = String(ctx.linkedinSlug || '').trim();
   if (liSlug && scoreDomainMatch(host, liSlug) >= 40) s += 45;
 
+  const lensCo = String(ctx.lensCompanyNameGuess || '').trim();
+  if (lensCo.length >= 3) {
+    const lensCompact = normalizeName(lensCo.replace(/\s+/g, ''));
+    const lensParts = normalizeText(lensCo)
+      .split(/\s+/)
+      .map((x) => normalizeName(x))
+      .filter((x) => x.length >= 3);
+    if (lensCompact.length >= 4 && hCompact.includes(lensCompact)) s += 52;
+    else {
+      let lp = 0;
+      for (const p of lensParts) {
+        if (p.length >= 3 && hCompact.includes(p)) lp = Math.max(lp, 34);
+      }
+      s += lp;
+    }
+    const firstLab = (h.split('.')[0] || '').replace(/[^a-z0-9]/gi, '');
+    const popularFirst =
+      /^(julie|marie|sophie|emma|camille|lea|chloe|sarah|laura|julien|thomas|nicolas|alexandre)$/i;
+    if (popularFirst.test(firstLab) && lensParts.length >= 1) {
+      let anyInHost = false;
+      for (const p of lensParts) {
+        if (p.length >= 4 && h.includes(p)) anyInHost = true;
+      }
+      const lensSlug = fold(lensCo).replace(/[^a-z0-9]/g, '');
+      if (lensSlug.length >= 5 && h.replace(/[^a-z0-9]/g, '').includes(lensSlug)) anyInHost = true;
+      if (!anyInHost) s -= 62;
+    }
+  }
+
   s += officialWebsitePathScoreAdjust(url);
 
   return s;
@@ -1312,6 +1736,139 @@ function buildBrandTokens(seedName, linkedinSlug) {
   if (compact.length >= 3) add(compact);
   const slugCompact = normalizeName(String(linkedinSlug || '').replace(/-/g, ''));
   if (slugCompact.length >= 3 && slugCompact !== compact) add(slugCompact);
+  return out;
+}
+
+function slugifyCompanyForLens(name) {
+  return fold(String(name || ''))
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+function sanitizeLensLinkedinUrl(raw) {
+  let u = sanitizeUrlString(raw);
+  if (!u) return '';
+  u = u.split('?')[0].split('#')[0];
+  if (!/^https?:\/\//i.test(u)) u = 'https://' + u.replace(/^\/+/, '');
+  return u;
+}
+
+/**
+ * @param {Record<string, unknown>} item
+ * @returns {{
+ *   linkedinPersonUrl: string,
+ *   linkedinTitle: string,
+ *   companyNameGuess: string,
+ *   brandTokensExtra: string[],
+ *   confidence: 'none'|'low'|'medium'|'high',
+ *   debug: Record<string, unknown>
+ * }}
+ */
+function extractGoogleLensOsintHints(item) {
+  const debug = { matches_considered: 0, best_score: null, best_title: null };
+  const out = {
+    linkedinPersonUrl: '',
+    linkedinTitle: '',
+    companyNameGuess: '',
+    brandTokensExtra: [],
+    confidence: /** @type {'none'|'low'|'medium'|'high'} */ ('none'),
+    debug,
+  };
+  if (!item || item.serpapi_google_lens_ok !== true) return out;
+
+  const fn = normalizeQueryValue(
+    /** @type {{ merged_author_first_name?: string, author_first_name?: string }} */ (item).merged_author_first_name ||
+      /** @type {{ author_first_name?: string }} */ (item).author_first_name ||
+      '',
+  );
+  const li = String(
+    /** @type {{ merged_author_last_initial?: string, author_last_initial?: string }} */ (item).merged_author_last_initial ||
+      /** @type {{ author_last_initial?: string }} */ (item).author_last_initial ||
+      '',
+  )
+    .trim()
+    .charAt(0)
+    .toUpperCase();
+
+  const exact = Array.isArray(item.google_lens_exact_matches) ? item.google_lens_exact_matches : [];
+  const visual = Array.isArray(item.google_lens_visual_matches) ? item.google_lens_visual_matches : [];
+  const rows = exact.concat(visual);
+  debug.matches_considered = rows.length;
+  if (!rows.length) return out;
+
+  function isDirectoryLens(title, link) {
+    const f = fold(String(title || ''));
+    const l = String(link || '');
+    if (/linkedin\.com\/pub\/dir/i.test(l)) return true;
+    return /\b\d+\+?\s*["']?[\w.]+\s*profiles?\b/i.test(f) || f.includes('profiles - linkedin');
+  }
+
+  function parseLensTitleForCompany(title) {
+    const parts = String(title || '')
+      .split(/\s*[–\-|]\s*/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (!parts.length) return { personGuess: '', companyGuess: '' };
+    const ps = parts.slice();
+    const lastFold = fold(ps[ps.length - 1]);
+    if (lastFold === 'linkedin' || lastFold.startsWith('linkedin')) ps.pop();
+    if (ps.length >= 2) {
+      return { personGuess: ps[0], companyGuess: ps.slice(1).join(' - ') };
+    }
+    return { personGuess: ps[0] || '', companyGuess: '' };
+  }
+
+  function lensRowScore(row, idx) {
+    const link = String(row.link || '').trim();
+    if (!/linkedin\.com\/in\//i.test(link)) return -999;
+    if (/linkedin\.com\/pub\/dir/i.test(link)) return -999;
+    const title = String(row.title || '');
+    if (isDirectoryLens(title, link)) return -500;
+    let s = 0;
+    const pos = Number(row.position) || idx + 1;
+    s += Math.max(0, 22 - pos * 2);
+    const blob = fold(title);
+    const fnf = fold(fn);
+    if (fnf.length >= 2 && blob.includes(fnf)) s += 44;
+    if (li && /[a-z]/i.test(li)) {
+      const re = new RegExp('\\b' + li.toLowerCase() + '\\b|\\b' + li.toLowerCase() + '\\.');
+      if (re.test(blob)) s += 28;
+    }
+    const { companyGuess } = parseLensTitleForCompany(title);
+    if (companyGuess && companyGuess.length > 2) s += 34;
+    return s;
+  }
+
+  let best = null;
+  let bestScore = -9999;
+  for (let i = 0; i < rows.length; i++) {
+    const sc = lensRowScore(rows[i], i);
+    if (sc > bestScore) {
+      bestScore = sc;
+      best = rows[i];
+    }
+  }
+  debug.best_score = bestScore;
+  if (!best || bestScore < 5) return out;
+
+  out.linkedinPersonUrl = sanitizeLensLinkedinUrl(String(best.link || ''));
+  out.linkedinTitle = String(best.title || '');
+  debug.best_title = out.linkedinTitle;
+  const parsed = parseLensTitleForCompany(out.linkedinTitle);
+  out.companyNameGuess = String(parsed.companyGuess || '').trim();
+  if (out.companyNameGuess.length < 2) out.companyNameGuess = '';
+
+  if (out.companyNameGuess) {
+    const slug = slugifyCompanyForLens(out.companyNameGuess);
+    out.brandTokensExtra = buildBrandTokens(out.companyNameGuess, slug);
+    const compact = normalizeName(out.companyNameGuess.replace(/\s+/g, ''));
+    if (compact.length >= 4 && out.brandTokensExtra.indexOf(compact) === -1) out.brandTokensExtra.push(compact);
+  }
+
+  if (bestScore >= 68) out.confidence = 'high';
+  else if (bestScore >= 42) out.confidence = 'medium';
+  else out.confidence = 'low';
+
   return out;
 }
 
@@ -1455,10 +2012,301 @@ function isHardRejectedNoiseCandidate(row) {
   return false;
 }
 
+// --- Fragment 02b — Malt : SearX découverte (presearch) + « Nom Ville Expériences » (presearch,brave), sans scrape HTML (Cloudflare). ---
+// Après 02 (parseSearxHttpResponse, searxResultUrl). Voir docs/how_to_find_prospect_infos.md.
+
+const DEFAULT_MALT_DISCOVERY_ENGINES = 'presearch';
+const DEFAULT_MALT_EXPERIENCE_ENGINES = 'presearch,brave';
+
+function maltDiscoveryEnginesFromEnv() {
+  if (typeof process !== 'undefined' && process.env) {
+    const e = String(process.env.SEARXNG_MALT_DISCOVERY_ENGINES || '').trim();
+    if (e) return e;
+  }
+  return DEFAULT_MALT_DISCOVERY_ENGINES;
+}
+
+function maltExperienceEnginesFromEnv() {
+  if (typeof process !== 'undefined' && process.env) {
+    const e = String(process.env.SEARXNG_MALT_EXPERIENCE_ENGINES || '').trim();
+    if (e) return e;
+  }
+  return DEFAULT_MALT_EXPERIENCE_ENGINES;
+}
+
+function extractMissionTitleMaltTokens(item) {
+  const raw = String(item.title || item.title_normalized || '').trim();
+  if (!raw) return [];
+  const out = [];
+  const parts = raw.split(/\s*[-–—]\s*/).map((p) => p.trim()).filter(Boolean);
+  const tail = parts.length ? parts[parts.length - 1] : raw;
+  const sluggy = tail.match(/[a-z0-9À-ÿ]+(?:-[a-z0-9À-ÿ]+)+/gi);
+  if (sluggy) {
+    for (const s of sluggy) {
+      const t = s.trim();
+      if (t.length >= 3 && t.length <= 40) out.push(t);
+    }
+  }
+  const fb = fold(raw);
+  if (/\bbtp\b/.test(fb)) out.push('btp');
+  if (/\bconstruction\b/.test(fb)) out.push('construction');
+  if (/\bchantier(s)?\b/.test(fb)) out.push('chantier');
+  const seen = new Set();
+  const uniq = [];
+  for (const x of out) {
+    const k = fold(x);
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
+    uniq.push(x);
+  }
+  return uniq.slice(0, 4);
+}
+
+function buildMaltSearxDiscoveryQuery(item) {
+  const fn = normalizeQueryValue(item.merged_author_first_name || item.author_first_name || '');
+  const li = String(item.merged_author_last_initial || item.author_last_initial || '')
+    .trim()
+    .charAt(0);
+  const cityRaw = String(item.city_name || item.city || '').trim();
+  const city = cityRaw.replace(/\s*\([^)]*\)\s*$/, '').trim();
+  if (fn.length < 2 || !city) return '';
+  const id = li && /[a-z]/i.test(li) ? fn + ' ' + li + '.' : fn;
+  const toks = extractMissionTitleMaltTokens(item);
+  const tail = toks.length ? ' ' + toks.slice(0, 3).join(' ') : '';
+  const q = ('malt ' + id + ' ' + city + tail).trim().replace(/\s+/g, ' ');
+  return q.length >= 8 && q.length <= 220 ? q : '';
+}
+
+function maltProfileUrlsFromSearxResults(results) {
+  const out = [];
+  const seen = new Set();
+  if (!Array.isArray(results)) return out;
+  for (const r of results) {
+    const ro = /** @type {Record<string, unknown>} */ (r);
+    const u = searxResultUrl(ro);
+    if (!u) continue;
+    const low = u.toLowerCase();
+    if (!/\/profile\//i.test(low)) continue;
+    if (!/malt\.fr\/|malt\.com\//i.test(low)) continue;
+    if (seen.has(u)) continue;
+    seen.add(u);
+    out.push(u);
+  }
+  return out.slice(0, 5);
+}
+
+/** Ex. « Antoine Altmayer, Developer Fullstack » → « Antoine Altmayer » */
+function extractFullNameFromMaltSerpTitle(title) {
+  const t = String(title || '').trim();
+  if (!t) return '';
+  const comma = t.indexOf(',');
+  if (comma > 2 && comma < 90) {
+    const name = t.slice(0, comma).trim();
+    const parts = name.split(/\s+/).filter(Boolean);
+    if (parts.length >= 2 && name.length >= 5 && name.length <= 80) return name;
+  }
+  return '';
+}
+
+function findBestMaltSerpRowForName(results) {
+  if (!Array.isArray(results)) return null;
+  for (const r of results) {
+    const ro = /** @type {Record<string, unknown>} */ (r);
+    const u = searxResultUrl(ro);
+    if (!u) continue;
+    if (!/\/profile\//i.test(u)) continue;
+    if (!/malt\.fr\/|malt\.com\//i.test(u)) continue;
+    const title = String(ro.title || ro.name || '').trim();
+    const name = extractFullNameFromMaltSerpTitle(title);
+    if (name) return { url: u, title, displayName: name };
+  }
+  return null;
+}
+
+function buildMaltExperienceSerpQuery(displayName, city) {
+  const n = String(displayName || '').trim();
+  const c = String(city || '')
+    .trim()
+    .replace(/\s*\([^)]*\)\s*$/, '');
+  if (!n || !c) return '';
+  const q = (n + ' ' + c + ' Expériences').trim().replace(/\s+/g, ' ');
+  return q.length >= 10 && q.length <= 220 ? q : '';
+}
+
 /**
- * @param {Record<string, unknown>} m
- * @returns {{ seed_type: string, seed_name: string|null, seed_url: string|null, seed_entity_kind: string }}
+ * @param {unknown[]} results
+ * @returns {{ company: string, activityArea: string, job: string, url?: string }[]}
  */
+function parseExperienceCompaniesFromSerpResults(results) {
+  const raw = [];
+  if (!Array.isArray(results)) return raw;
+  for (const r of results) {
+    const ro = /** @type {Record<string, unknown>} */ (r);
+    const u = searxResultUrl(ro);
+    if (!u) continue;
+    if (!/linkedin\.com\/in\//i.test(u)) continue;
+    const title = String(ro.title || ro.name || '');
+    const content = String(ro.content || ro.description || ro.snippet || '');
+    const blob = title + ' ' + content;
+    const mTitle = title.match(/\s*-\s*([^|]+?)\s*\|\s*LinkedIn/i);
+    if (mTitle) {
+      let co = mTitle[1].trim();
+      co = co.replace(/\s*…\s*$/i, '').trim();
+      if (co && fold(co) !== 'linkedin' && co.length >= 2 && co.length < 70) {
+        raw.push({ company: co, activityArea: '', job: '', url: u });
+      }
+    }
+    const mSnip = content.match(/(?:Expérience|Experience)\s*:\s*([^·•\n|]+)/i);
+    if (mSnip) {
+      let co = mSnip[1].trim().replace(/\s*…\s*$/i, '').trim();
+      if (co && co.length >= 2 && co.length < 80 && !/^voir\s/i.test(co)) {
+        raw.push({ company: co, activityArea: '', job: '', url: u });
+      }
+    }
+  }
+  const seen = new Set();
+  const dedup = [];
+  for (const row of raw) {
+    const k = fold(row.company);
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
+    dedup.push(row);
+  }
+  return dedup;
+}
+
+function pickPrimaryMaltExperienceFromSerp(rows, titleTokens) {
+  if (!rows.length) return null;
+  const tf = titleTokens.map((t) => fold(String(t || ''))).filter(Boolean);
+  function score(r) {
+    let s = 0;
+    const b = fold(r.company);
+    for (const t of tf) {
+      if (t.length >= 2 && b.includes(t)) s += 5;
+    }
+    if (b.length <= 18) s += 1;
+    return s;
+  }
+  let best = rows[0];
+  let bestS = score(best);
+  for (let i = 1; i < rows.length; i++) {
+    const sc = score(rows[i]);
+    if (sc > bestS) {
+      best = rows[i];
+      bestS = sc;
+    }
+  }
+  return best;
+}
+
+function fallbackDisplayNameForExperienceQuery(item) {
+  const d = normalizeQueryValue(
+    item.author_display_name || item.merged_author_display_name || '',
+  );
+  if (d && d.length >= 5 && d.length <= 80) return d.replace(/\s+/g, ' ').trim();
+  const fn = normalizeQueryValue(item.merged_author_first_name || item.author_first_name || '');
+  const li = String(item.merged_author_last_initial || item.author_last_initial || '')
+    .trim()
+    .charAt(0);
+  if (fn.length < 2) return '';
+  return li && /[a-z]/i.test(li) ? fn + ' ' + li + '.' : fn;
+}
+
+/**
+ * @param {import('n8n-workflow').IHttpRequestHelper} httpRequest
+ * @param {Record<string, unknown>} item
+ * @param {string} searxBaseUrl
+ */
+async function fetchMaltFreelanceSignals(httpRequest, item, searxBaseUrl) {
+  const discoveryEngines = maltDiscoveryEnginesFromEnv();
+  const experienceEngines = maltExperienceEnginesFromEnv();
+  const titleToks = extractMissionTitleMaltTokens(item);
+  const cityRaw = String(item.city_name || item.city || '').trim();
+  const city = cityRaw.replace(/\s*\([^)]*\)\s*$/, '').trim();
+
+  const base = {
+    malt_discovery_query: null,
+    malt_discovery_engines: discoveryEngines,
+    malt_experience_query: null,
+    malt_experience_engines: experienceEngines,
+    malt_display_name_guess: null,
+    malt_profile_url: null,
+    malt_profile_http_status: null,
+    malt_profile_ok: false,
+    malt_experience_company_primary: null,
+    malt_experience_linkedin_person_url: null,
+    malt_experience_activity_primary: null,
+    malt_experience_job_primary: null,
+    malt_experiences_count: 0,
+    malt_title_tokens_used: titleToks,
+    malt_error: null,
+  };
+
+  const q = buildMaltSearxDiscoveryQuery(item);
+  if (!q) {
+    base.malt_error = 'skip_no_query';
+    return base;
+  }
+  base.malt_discovery_query = q;
+
+  let parsed1 = { results: [] };
+  try {
+    const res = await httpRequest({
+      method: 'GET',
+      url: buildSearxngRequestUrl(searxBaseUrl, q, discoveryEngines),
+      json: true,
+      timeout: 25000,
+    });
+    parsed1 = parseSearxHttpResponse(res);
+    const urls = maltProfileUrlsFromSearxResults(parsed1.results || []);
+    const frFirst = urls.find((u) => /malt\.fr\//i.test(u));
+    base.malt_profile_url = frFirst || urls[0] || null;
+  } catch (e) {
+    base.malt_error = 'searx_discovery:' + String(/** @type {{ message?: string }} */ (e).message || e).slice(0, 180);
+    return base;
+  }
+
+  const maltRow = findBestMaltSerpRowForName(parsed1.results || []);
+  let displayName = maltRow ? maltRow.displayName : '';
+  if (!displayName) displayName = fallbackDisplayNameForExperienceQuery(item);
+  base.malt_display_name_guess = displayName || null;
+  if (maltRow && maltRow.url) base.malt_profile_url = maltRow.url;
+
+  const q2 = buildMaltExperienceSerpQuery(displayName, city);
+  if (!q2) {
+    base.malt_error = base.malt_profile_url ? 'skip_no_display_name_for_experience_query' : 'no_malt_profile_in_serp';
+    return base;
+  }
+  base.malt_experience_query = q2;
+
+  try {
+    const res2 = await httpRequest({
+      method: 'GET',
+      url: buildSearxngRequestUrl(searxBaseUrl, q2, experienceEngines),
+      json: true,
+      timeout: 25000,
+    });
+    const parsed2 = parseSearxHttpResponse(res2);
+    const rows = parseExperienceCompaniesFromSerpResults(parsed2.results || []);
+    base.malt_experiences_count = rows.length;
+    const primary = pickPrimaryMaltExperienceFromSerp(rows, titleToks) || rows[0];
+    if (primary && primary.company) {
+      base.malt_experience_company_primary = primary.company;
+      if (primary.url) base.malt_experience_linkedin_person_url = primary.url;
+      base.malt_profile_ok = true;
+    } else {
+      base.malt_error = base.malt_profile_url ? 'no_company_in_experience_serp' : 'no_malt_profile_in_serp';
+    }
+  } catch (e) {
+    base.malt_error =
+      'searx_experience:' + String(/** @type {{ message?: string }} */ (e).message || e).slice(0, 180);
+  }
+
+  return base;
+}
+
+// --- Fragment 03/07 — Graine d’enrichissement, construction requêtes Searx, plans contact / gap / intent ---
+
 function pickEnrichmentSeed(m) {
   const base = (name, type, url, kind) => ({
     seed_type: type,
@@ -1621,6 +2469,94 @@ function buildEnrichmentQueries(seed, m) {
     debug.strong_queries_generated = debug.strong_queries_generated.concat(list);
     for (const sq of list) {
       pushQ(sq, strategyTag);
+    }
+  }
+
+  const lensHints = extractGoogleLensOsintHints(m);
+  debug.google_lens_osint_hints = {
+    confidence: lensHints.confidence,
+    companyNameGuess: lensHints.companyNameGuess || null,
+    linkedinPersonUrl: lensHints.linkedinPersonUrl ? true : false,
+  };
+  if (lensHints.companyNameGuess) {
+    const cq = quoteTerm(lensHints.companyNameGuess);
+    if (cq) {
+      pushQ(cq + ' site officiel', 'lens:company_website');
+      pushQ(cq + ' contact email', 'lens:company_contact');
+      pushQ('site:linkedin.com/company ' + cq, 'lens:linkedin_company');
+      if (city) pushQ(cq + ' ' + quoteTerm(city), 'lens:company+city');
+      else pushQ(cq + ' france', 'lens:company+fr');
+    }
+  }
+  if (lensHints.linkedinPersonUrl) {
+    const mVanity = String(lensHints.linkedinPersonUrl).match(/linkedin\.com\/in\/([^/?#]+)/i);
+    if (mVanity) {
+      try {
+        pushQ('site:linkedin.com/in ' + decodeURIComponent(mVanity[1]), 'lens:linkedin_vanity');
+      } catch (_) {
+        pushQ('site:linkedin.com/in ' + mVanity[1], 'lens:linkedin_vanity');
+      }
+    }
+  }
+
+  debug.lbf_freelance_profile_hint = {
+    slug: m.lbf_freelance_profile_slug || null,
+    url: m.lbf_freelance_profile_url || null,
+    ok: !!m.lbf_freelance_profile_ok,
+    instagram_count: Array.isArray(m.lbf_freelance_instagram_handles)
+      ? m.lbf_freelance_instagram_handles.length
+      : 0,
+    websites_count: Array.isArray(m.lbf_freelance_website_candidates)
+      ? m.lbf_freelance_website_candidates.length
+      : 0,
+  };
+  const lbfSites = Array.isArray(m.lbf_freelance_website_candidates) ? m.lbf_freelance_website_candidates : [];
+  for (const rawU of lbfSites.slice(0, 3)) {
+    const h = hostFromUrl(String(rawU || ''));
+    if (!h || isPlatformHost(h)) continue;
+    const dom = h.replace(/^www\./i, '');
+    pushQ('site:' + dom + ' contact', 'lbf:site_contact');
+    pushQ('site:' + dom + ' email', 'lbf:site_email');
+    pushQ('site:' + dom + ' téléphone', 'lbf:site_phone');
+  }
+  const lbfIg = Array.isArray(m.lbf_freelance_instagram_handles) ? m.lbf_freelance_instagram_handles : [];
+  for (const ig of lbfIg.slice(0, 3)) {
+    const q = quoteTerm(String(ig || '').replace(/^@/, ''));
+    if (q) pushQ(q + ' instagram', 'lbf:instagram');
+  }
+
+  debug.malt_freelance_hint = {
+    ok: !!m.malt_profile_ok,
+    profile_url: m.malt_profile_url || null,
+    company: m.malt_experience_company_primary || null,
+    activity: m.malt_experience_activity_primary || null,
+    discovery_query: m.malt_discovery_query || null,
+    experience_query: m.malt_experience_query || null,
+    display_name_guess: m.malt_display_name_guess || null,
+  };
+  const maltCoRaw = String(m.malt_experience_company_primary || '').trim();
+  if (maltCoRaw) {
+    const mc = quoteTerm(maltCoRaw);
+    if (mc) {
+      if (city) {
+        pushQ(mc + ' ' + quoteTerm(city), 'malt:company+city');
+        pushQ(mc + ' ' + quoteTerm(city) + ' site officiel', 'malt:company+city_web');
+      }
+      pushQ(mc + ' site officiel', 'malt:company_website');
+      pushQ('site:linkedin.com/company ' + mc, 'malt:linkedin_company');
+      pushQ(mc + ' linkedin', 'malt:linkedin_broad');
+      const act = String(m.malt_experience_activity_primary || '');
+      if (act && /btp|construction|chantier/i.test(act)) {
+        pushQ(mc + ' btp', 'malt:company+btp');
+        pushQ(mc + ' construction', 'malt:company+construction');
+      }
+      const slugCompact = maltCoRaw.replace(/\s+/g, '');
+      if (slugCompact.length <= 14 && /^[A-Za-z0-9][A-Za-z0-9-]*$/.test(slugCompact)) {
+        const slug = slugCompact.toLowerCase();
+        pushQ(slug + '.ac linkedin', 'malt:domain_ac_linkedin');
+        pushQ('site:' + slug + '.ac contact', 'malt:site_ac_contact');
+        pushQ('site:' + slug + '.ac email', 'malt:site_ac_email');
+      }
     }
   }
 
@@ -1817,6 +2753,8 @@ function buildPostSearchContactIntentQueries(seedName, linkedinSlug, officialDom
   }
   return out.slice(0, MAX_POST_SEARCH_CONTACT_INTENT_QUERIES);
 }
+
+// --- Fragment 04/07 — Extraction email/tél depuis texte & HTML, fetch HTTP, scrape site officiel ---
 
 function isLikelyContactPage(r) {
   const u = fold(r.url || '');
@@ -2053,6 +2991,8 @@ async function scrapeOfficialWebsiteHttpRows(httpRequest, officialUrl) {
   return { rows, sources_used };
 }
 
+// --- Fragment 05/07 — Classification contacts, fusion découverte, mergeEnrichmentSignals (phase A) ---
+
 function extractContactsFromResultRow(r) {
   const u = String(r.url || '');
   const blob = String(r.title || '') + ' ' + String(r.content || '') + ' ' + u;
@@ -2085,7 +3025,9 @@ function classifyEmailForEnrichment(email, officialDomain, sourceUrl) {
 
   if (FREEMAIL_RE.test(emailDomain)) return od ? 'discarded' : 'unverified';
   if (od && emailDomain && hostMatchesOfficialDomain(emailDomain, od)) return 'verified';
-  if (od && sourceDomain && hostMatchesOfficialDomain(sourceDomain, od)) return 'verified';
+  // Un email trouvé sur le site officiel n'est pas forcément "officiel" si son domaine ne matche pas.
+  // Ex: pages partenaires, mentions presse, annuaires → éviter faux positifs "verified" cross-domain.
+  if (od && sourceDomain && hostMatchesOfficialDomain(sourceDomain, od)) return 'unverified';
   if (od && emailDomain && !hostMatchesOfficialDomain(emailDomain, od)) return 'discarded';
   return 'unverified';
 }
@@ -2158,6 +3100,12 @@ function scoreLinkedinCandidate(r, seedName, ctx, kind, noiseCtx) {
   const blob = String(r.title || '') + ' ' + String(r.content || '');
   if (seedName && isNameMatch(seedName, blob)) s += 5;
   if (ctx.missionCityNorm && normalizeText(blob).includes(String(ctx.missionCityNorm))) s += 2;
+  const lensU = String(/** @type {{ lensLinkedinPersonUrl?: string }} */ (ctx).lensLinkedinPersonUrl || '').trim();
+  if (kind === 'person' && lensU) {
+    const a = normalizeLinkedinPersonPath(r.url);
+    const b = normalizeLinkedinPersonPath(lensU);
+    if (a && b && a === b) s += 95;
+  }
   return s;
 }
 
@@ -2329,6 +3277,36 @@ function mergeEnrichmentSignals(rawRows, ctx) {
   }
   const noiseCtx = { ...ctx, _domainHostCounts: domainHostCounts };
   const brandTokens = buildBrandTokens(seedName, String(ctx.linkedinSlug || ''));
+  const lensExtra = Array.isArray(ctx.lensBrandTokensExtra) ? ctx.lensBrandTokensExtra : [];
+  for (const t of lensExtra) {
+    if (t && brandTokens.indexOf(t) === -1) brandTokens.push(t);
+  }
+  const lensCoTok = String(ctx.lensCompanyNameGuess || '').trim();
+  if (lensCoTok) {
+    const compact = normalizeName(lensCoTok.replace(/\s+/g, ''));
+    if (compact.length >= 4 && brandTokens.indexOf(compact) === -1) brandTokens.push(compact);
+  }
+  for (const rawU of ctx.lbfFreelanceWebsiteCandidates || []) {
+    const h = hostFromUrl(String(rawU || ''));
+    if (!h) continue;
+    const label = h.replace(/^www\./i, '').split('.')[0];
+    const t = normalizeBrandToken(label);
+    if (t.length >= 3 && brandTokens.indexOf(t) === -1) brandTokens.push(t);
+  }
+  for (const ig of ctx.lbfFreelanceInstagramHandles || []) {
+    const raw = String(ig || '').replace(/^@/, '');
+    const t = normalizeBrandToken(raw);
+    if (t.length >= 3 && brandTokens.indexOf(t) === -1) brandTokens.push(t);
+    const compact = normalizeBrandToken(raw.replace(/\./g, ''));
+    if (compact.length >= 4 && compact !== t && brandTokens.indexOf(compact) === -1) brandTokens.push(compact);
+  }
+  const maltCoTok = String(ctx.maltExperienceCompanyPrimary || '').trim();
+  if (maltCoTok) {
+    const compactM = normalizeName(maltCoTok.replace(/\s+/g, ''));
+    if (compactM.length >= 3 && brandTokens.indexOf(compactM) === -1) brandTokens.push(compactM);
+    const tm = normalizeBrandToken(maltCoTok);
+    if (tm.length >= 3 && brandTokens.indexOf(tm) === -1) brandTokens.push(tm);
+  }
 
   const source_type_candidates = rows.map((r) => {
     const host = hostFromUrl(r.url);
@@ -2386,6 +3364,8 @@ function mergeEnrichmentSignals(rawRows, ctx) {
         companyName: String(ctx.companyName || ctx.seedName || ''),
         linkedinSlug: String(ctx.linkedinSlug || ''),
         linkedinCompanyUrl: liHintForWc,
+        lensCompanyNameGuess: String(ctx.lensCompanyNameGuess || ''),
+        maltExperienceCompanyPrimary: String(ctx.maltExperienceCompanyPrimary || ''),
       });
       return { r, oi, wc };
     })
@@ -2437,6 +3417,8 @@ function mergeEnrichmentSignals(rawRows, ctx) {
           companyName: String(ctx.companyName || ctx.seedName || ''),
           linkedinSlug: String(ctx.linkedinSlug || ''),
           linkedinCompanyUrl: liH,
+          lensCompanyNameGuess: String(ctx.lensCompanyNameGuess || ''),
+          maltExperienceCompanyPrimary: String(ctx.maltExperienceCompanyPrimary || ''),
         });
         const wcB = scoreOfficialWebsiteCandidate({
           url: b.url,
@@ -2445,6 +3427,8 @@ function mergeEnrichmentSignals(rawRows, ctx) {
           companyName: String(ctx.companyName || ctx.seedName || ''),
           linkedinSlug: String(ctx.linkedinSlug || ''),
           linkedinCompanyUrl: liH,
+          lensCompanyNameGuess: String(ctx.lensCompanyNameGuess || ''),
+          maltExperienceCompanyPrimary: String(ctx.maltExperienceCompanyPrimary || ''),
         });
         if (wcB !== wcA) return wcB - wcA;
         const oiD = officialWebsiteOsintScore(b, ctx) - officialWebsiteOsintScore(a, ctx);
@@ -2490,8 +3474,48 @@ function mergeEnrichmentSignals(rawRows, ctx) {
       }
     }
   }
-  const linkedin_company_url = bestLiCo && bestLiCoSc >= MIN_LINKEDIN_COMPANY_SCORE ? bestLiCo.url : null;
-  const linkedin_person_url = bestLiPer && bestLiPerSc >= MIN_LINKEDIN_PERSON_SCORE ? bestLiPer.url : null;
+  let linkedin_company_url = bestLiCo && bestLiCoSc >= MIN_LINKEDIN_COMPANY_SCORE ? bestLiCo.url : null;
+
+  /** Si le slug LI du ctx (ex. sobrio-innov) colle à la graine mission mais le meilleur score pointe ailleurs (ex. club Malt), préférer la ligne /company/slugCtx dans les rows. */
+  const slugCtx = String(ctx.linkedinSlug || '').trim().toLowerCase();
+  if (slugCtx.length >= 3 && linkedin_company_url) {
+    const pickedSlug = extractCompanySlugFromLinkedIn(linkedin_company_url);
+    if (pickedSlug && fold(pickedSlug) !== fold(slugCtx)) {
+      const seedRaw = String(ctx.seedName || '').trim();
+      const seedBrand = seedRaw ? normalizeName(normalizeBrand(seedRaw)) : '';
+      if (seedBrand.length >= 3 && slugEmployerAlignmentScore(slugCtx, seedBrand) >= 96) {
+        let matchRow = null;
+        let matchSc = -999;
+        for (const r of rows) {
+          if (r._stype !== 'linkedin_company_candidate') continue;
+          if (bestEnrichmentSourceRejectedAsNoise(r, noiseCtx)) continue;
+          const us = extractCompanySlugFromLinkedIn(r.url);
+          if (!us || fold(us) !== fold(slugCtx)) continue;
+          const s = scoreLinkedinCandidate(r, seedName, ctx, 'company', noiseCtx) + computeRankBonus(r._discRank + 1);
+          if (s > matchSc) {
+            matchSc = s;
+            matchRow = r;
+          }
+        }
+        if (matchRow && matchSc >= MIN_LINKEDIN_COMPANY_SCORE) {
+          linkedin_company_url = sanitizeUrlString(matchRow.url);
+          bestLiCo = matchRow;
+          bestLiCoSc = matchSc;
+        }
+      }
+    }
+  }
+
+  let linkedin_person_url = bestLiPer && bestLiPerSc >= MIN_LINKEDIN_PERSON_SCORE ? bestLiPer.url : null;
+  const lensPer = String(ctx.lensLinkedinPersonUrl || '').trim();
+  const lensConf = String(ctx.lensConfidence || '');
+  if (lensPer) {
+    if (lensConf === 'high' || lensConf === 'medium') {
+      linkedin_person_url = sanitizeUrlString(lensPer);
+    } else if (!linkedin_person_url) {
+      linkedin_person_url = sanitizeUrlString(lensPer);
+    }
+  }
 
   const officialDomain = official_website_domain || '';
 
@@ -2673,6 +3697,8 @@ function mergeEnrichmentSignals(rawRows, ctx) {
   };
 }
 
+// --- Fragment 06/07 — Confiance, emptySignals, domaine résultat, buildEnrichmentOutput ---
+
 function enrichmentConfidence(signals, statusFill) {
   const hasSite =
     !!(signals.official_website || signals.website) &&
@@ -2746,6 +3772,90 @@ function enrichmentResultOfficialDomain(merged) {
     return r || null;
   }
   return null;
+}
+
+function domainFromEmail(email) {
+  const e = String(email || '').trim().toLowerCase();
+  const at = e.lastIndexOf('@');
+  if (at <= 0) return '';
+  return e.slice(at + 1).replace(/^www\./, '').trim();
+}
+
+function computeOsintQuality(merged, derived, debug) {
+  const reasons = [];
+  let score = 0;
+
+  const officialWeb = derived.officialWeb;
+  const officialDom = derived.officialDom;
+  const emailPublic = derived.emailPublic;
+  const phonePublic = derived.phonePublic;
+  const linkedinCompany = derived.linkedinCompanyUrl;
+  const registryUrl = derived.registryUrl;
+
+  const hasOfficial = !!(officialWeb && officialDom);
+  const hasLiCo = !!linkedinCompany;
+  const hasReg = !!registryUrl;
+  const hasVerifiedEmail = !!emailPublic;
+  const hasVerifiedPhone = !!phonePublic;
+
+  if (hasOfficial) score += 45;
+  if (hasLiCo) score += 20;
+  if (hasReg) score += 12;
+  if (hasVerifiedEmail) score += 18;
+  if (hasVerifiedPhone) score += 15;
+
+  const emailDom = emailPublic ? domainFromEmail(emailPublic) : '';
+  if (officialDom && emailDom && !hostMatchesOfficialDomain(emailDom, officialDom)) {
+    reasons.push('cross_domain_email');
+    score -= 45;
+  }
+
+  if (officialWeb) {
+    const u = String(officialWeb);
+    const path = normalizedUrlPathForScoring(u);
+    const hasTracking = u.includes('srsltid=') || u.includes('utm_') || u.includes('gclid=') || u.includes('fbclid=');
+    if (hasTracking) {
+      reasons.push('official_url_tracking_params');
+      score -= 12;
+    }
+    if (path && path !== '/' && path.split('/').filter(Boolean).length >= 2) {
+      reasons.push('official_url_deep_path');
+      score -= 10;
+    }
+  }
+
+  const contactDbg = merged && merged.candidate_contact_debug ? merged.candidate_contact_debug : null;
+  const pagesFetched = contactDbg && Array.isArray(contactDbg.pages_fetched) ? contactDbg.pages_fetched.length : 0;
+  if (hasOfficial && pagesFetched === 0) {
+    reasons.push('no_http_scrape_pages');
+    score -= 6;
+  }
+
+  const guessed = Array.isArray(merged.guessed_contacts) ? merged.guessed_contacts : [];
+  if (guessed.some((g) => g && g.type === 'website_confidence')) {
+    reasons.push('website_marked_medium_confidence');
+    score -= 10;
+  }
+
+  if (!hasOfficial && !hasLiCo && !hasReg && !hasVerifiedEmail && !hasVerifiedPhone) {
+    reasons.push('no_strong_signals');
+  }
+
+  score = Math.max(0, Math.min(100, Math.round(score)));
+
+  let quality = 'bad';
+  if (score >= 80 && hasOfficial && (hasLiCo || hasReg || hasVerifiedEmail || hasVerifiedPhone)) quality = 'verified';
+  else if (score >= 60 && hasOfficial) quality = 'likely';
+  else if (score >= 35) quality = 'uncertain';
+
+  const dashboardVisible = quality === 'verified' || quality === 'likely';
+
+  return {
+    osint_quality: quality,
+    osint_trust_score: score,
+    osint_reasons: reasons,
+    dashboard_visible: dashboardVisible,
+  };
 }
 
 function buildEnrichmentOutput(m, merged, opts) {
@@ -2827,6 +3937,23 @@ function buildEnrichmentOutput(m, merged, opts) {
     candidate_contact_debug: opts.contactDebug || null,
   };
 
+  const osintMeta = computeOsintQuality(
+    result,
+    {
+      officialWeb,
+      officialDom: officialDomOut || '',
+      emailPublic: result.email_public,
+      phonePublic: result.phone_public,
+      linkedinCompanyUrl: linkedinCompanyOut,
+      registryUrl: registryOut,
+    },
+    debug,
+  );
+  result.osint_quality = osintMeta.osint_quality;
+  result.osint_trust_score = osintMeta.osint_trust_score;
+  result.osint_reasons = osintMeta.osint_reasons;
+  result.dashboard_visible = osintMeta.dashboard_visible;
+
   const src = leadScoreSource(m);
   if (status === 'skipped' && debug.skip && debug.reason) {
     result.enrichment_notes.push('skipped: ' + debug.reason);
@@ -2847,6 +3974,10 @@ function buildEnrichmentOutput(m, merged, opts) {
 
   return {
     ...m,
+    osint_quality: result.osint_quality,
+    osint_trust_score: result.osint_trust_score,
+    osint_reasons: result.osint_reasons,
+    dashboard_visible: result.dashboard_visible,
     candidate_website: officialWeb,
     candidate_domain: officialDomOut,
     candidate_public_contacts: candidatePublicContacts,
@@ -2865,15 +3996,20 @@ function buildEnrichmentOutput(m, merged, opts) {
   };
 }
 
+// --- Fragment 07/08 — Orchestration : Searx phase A, merge, contacts, sortie ---
+
 return (async () => {
+  let itemEnriched = item;
   try {
     const httpRequest = this.helpers.httpRequest.bind(this.helpers);
+    const lbfMeta = await fetchLbfFreelanceProfileSignals(httpRequest, item);
+    itemEnriched = { ...item, ...lbfMeta };
 
-    if (item.classified_should_search === false) {
+    if (itemEnriched.classified_should_search === false) {
       return {
         json: buildEnrichmentOutput(
-          item,
-          emptySignals(item),
+          itemEnriched,
+          emptySignals(itemEnriched),
           {
             status: 'skipped',
             queriesUsed: [],
@@ -2883,12 +4019,12 @@ return (async () => {
       };
     }
 
-    const st = item.candidate_search_status;
+    const st = itemEnriched.candidate_search_status;
     if (st === 'skipped' || st === 'error') {
       return {
         json: buildEnrichmentOutput(
-          item,
-          emptySignals(item),
+          itemEnriched,
+          emptySignals(itemEnriched),
           {
             status: 'skipped',
             queriesUsed: [],
@@ -2901,8 +4037,8 @@ return (async () => {
     if (st == null || st === '') {
       return {
         json: buildEnrichmentOutput(
-          item,
-          emptySignals(item),
+          itemEnriched,
+          emptySignals(itemEnriched),
           {
             status: 'skipped',
             queriesUsed: [],
@@ -2923,13 +4059,41 @@ return (async () => {
         String(process.env.SEARXNG_ENGINES || '').trim()) ||
       DEFAULT_SEARXNG_ENGINES;
 
-    const seed = pickEnrichmentSeed(item);
-    const { queries, debug: qDebug } = buildEnrichmentQueries(seed, item);
+    const maltMeta = await fetchMaltFreelanceSignals(httpRequest, itemEnriched, searxngBaseUrl);
+    itemEnriched = { ...itemEnriched, ...maltMeta };
+
+    const seed = pickEnrichmentSeed(itemEnriched);
+    const lensHintsPre = extractGoogleLensOsintHints(itemEnriched);
+    const { queries, debug: qDebug } = buildEnrichmentQueries(seed, itemEnriched);
     const debug = {
       provider: 'searxng_local_docker',
       endpoint: searxngBaseUrl,
       searxng_engines: searxngEngines,
       query_plan: qDebug,
+      google_lens_osint: lensHintsPre,
+      lbf_freelance_profile: {
+        slug: itemEnriched.lbf_freelance_profile_slug ?? null,
+        url: itemEnriched.lbf_freelance_profile_url ?? null,
+        ok: !!itemEnriched.lbf_freelance_profile_ok,
+        http_status: itemEnriched.lbf_freelance_profile_http_status ?? null,
+        error: itemEnriched.lbf_freelance_error ?? null,
+        instagram_handles: itemEnriched.lbf_freelance_instagram_handles || [],
+        website_candidates: itemEnriched.lbf_freelance_website_candidates || [],
+      },
+      malt_freelance: {
+        discovery_query: itemEnriched.malt_discovery_query ?? null,
+        discovery_engines: itemEnriched.malt_discovery_engines ?? null,
+        experience_query: itemEnriched.malt_experience_query ?? null,
+        experience_engines: itemEnriched.malt_experience_engines ?? null,
+        display_name_guess: itemEnriched.malt_display_name_guess ?? null,
+        profile_url: itemEnriched.malt_profile_url ?? null,
+        linkedin_person_url: itemEnriched.malt_experience_linkedin_person_url ?? null,
+        ok: !!itemEnriched.malt_profile_ok,
+        company: itemEnriched.malt_experience_company_primary ?? null,
+        activity: itemEnriched.malt_experience_activity_primary ?? null,
+        experience_rows_parsed: itemEnriched.malt_experiences_count ?? 0,
+        error: itemEnriched.malt_error ?? null,
+      },
       linkedin_slug_extracted: qDebug.linkedin_slug_extracted,
       strong_queries_generated: qDebug.strong_queries_generated || [],
       strong_queries_used: qDebug.strong_queries_used || [],
@@ -2941,7 +4105,7 @@ return (async () => {
 
     if (!queries.length) {
       return {
-        json: buildEnrichmentOutput(item, emptySignals(item), {
+        json: buildEnrichmentOutput(itemEnriched, emptySignals(itemEnriched), {
           status: 'no_public_data',
           queriesUsed: [],
           debug: { ...debug, reason: 'no_queries_built' },
@@ -2993,25 +4157,42 @@ return (async () => {
       }
     }
 
-    const cityRaw = String(item.city_name || item.city || '').trim().replace(/\s*\([^)]*\)\s*$/, '');
-    const companies = (item.merged_company_name_candidates || []).filter(Boolean);
+    const cityRaw = String(itemEnriched.city_name || itemEnriched.city || '')
+      .trim()
+      .replace(/\s*\([^)]*\)\s*$/, '');
+    const companies = (itemEnriched.merged_company_name_candidates || []).filter(Boolean);
+    const lensHints = lensHintsPre;
     const ctx = {
       seedName: seed.seed_name ? String(seed.seed_name) : '',
       seedEntityKind: seed.seed_entity_kind || '',
-      linkedinSlug: getPrimaryLinkedinCompanySlug(item),
-      companyName: primaryLeadName(item) || companies[0] || '',
+      linkedinSlug: linkedinCompanySlugForEnrichMergeCtx(itemEnriched, allRows),
+      companyName: primaryLeadName(itemEnriched) || companies[0] || '',
       companyNames: companies,
-      authorFirstName: normalizeQueryValue(item.merged_author_first_name || item.author_first_name || ''),
+      authorFirstName: normalizeQueryValue(
+        itemEnriched.merged_author_first_name || itemEnriched.author_first_name || '',
+      ),
       missionCityRaw: cityRaw,
       missionCityNorm: normalizeText(cityRaw),
       departmentCode:
-        item.department_code != null ? String(item.department_code).replace(/\D/g, '').slice(0, 3) : null,
-      mergedSector: item.merged_sector_guess || '',
-      techKeywords: (item.merged_tech_keywords || []).filter(Boolean),
+        itemEnriched.department_code != null
+          ? String(itemEnriched.department_code).replace(/\D/g, '').slice(0, 3)
+          : null,
+      mergedSector: itemEnriched.merged_sector_guess || '',
+      techKeywords: (itemEnriched.merged_tech_keywords || []).filter(Boolean),
+      lensLinkedinPersonUrl: lensHints.linkedinPersonUrl || '',
+      lensCompanyNameGuess: lensHints.companyNameGuess || '',
+      lensConfidence: lensHints.confidence || 'none',
+      lensBrandTokensExtra: lensHints.brandTokensExtra || [],
+      lbfFreelanceWebsiteCandidates: itemEnriched.lbf_freelance_website_candidates || [],
+      lbfFreelanceInstagramHandles: itemEnriched.lbf_freelance_instagram_handles || [],
+      maltExperienceCompanyPrimary: itemEnriched.malt_experience_company_primary || '',
+      maltProfileUrl: itemEnriched.malt_profile_url || '',
     };
 
     debug.all_rows_before_merge = allRows.length;
-    const scoredRaw = Array.isArray(item.candidate_search_scored) ? item.candidate_search_scored : [];
+    const scoredRaw = Array.isArray(itemEnriched.candidate_search_scored)
+      ? itemEnriched.candidate_search_scored
+      : [];
     const resolvedFromScored = await resolveOfficialWebsiteFull(httpRequest, scoredRaw, ctx);
     debug.resolve_official_website = resolvedFromScored;
 
@@ -3026,7 +4207,51 @@ return (async () => {
     }
     debug.enrich_bootstrap_rows_from_scored = bootstrapRowsFromScored.length;
 
-    const pack = mergeEnrichmentSignals(bootstrapRowsFromScored.concat(allRows), ctx);
+    const lensBootstrapRows = [];
+    if (lensHints.linkedinPersonUrl) {
+      lensBootstrapRows.push({
+        url: lensHints.linkedinPersonUrl,
+        title: lensHints.linkedinTitle || 'LinkedIn profile (Google Lens)',
+        content: 'synthetic:serpapi_google_lens confidence=' + String(lensHints.confidence),
+      });
+    }
+    debug.lens_bootstrap_rows = lensBootstrapRows.length;
+
+    const lbfBootstrapRows = [];
+    const lbfUrls = Array.isArray(itemEnriched.lbf_freelance_website_candidates)
+      ? itemEnriched.lbf_freelance_website_candidates
+      : [];
+    for (const u of lbfUrls.slice(0, 3)) {
+      const url = String(u || '').trim();
+      if (!url) continue;
+      lbfBootstrapRows.push({
+        url,
+        title: 'Site (profil public LBF)',
+        content: 'bootstrap:lbf_freelance_profile',
+      });
+    }
+    debug.lbf_bootstrap_rows = lbfBootstrapRows.length;
+
+    const maltBootstrapRows = [];
+    if (itemEnriched.malt_profile_url) {
+      maltBootstrapRows.push({
+        url: String(itemEnriched.malt_profile_url).trim(),
+        title: 'Profil Malt',
+        content:
+          'bootstrap:malt_fr company=' +
+          String(itemEnriched.malt_experience_company_primary || '').slice(0, 160),
+      });
+    }
+    debug.malt_bootstrap_rows = maltBootstrapRows.length;
+
+    const pack = mergeEnrichmentSignals(
+      maltBootstrapRows
+        .concat(lbfBootstrapRows)
+        .concat(lensBootstrapRows)
+        .concat(bootstrapRowsFromScored)
+        .concat(allRows),
+      ctx,
+    );
     debug.filtered_results = pack.filtered_results;
     debug.scores = pack.scores;
     const merged = pack.merged;
@@ -3085,13 +4310,21 @@ return (async () => {
     debug.post_search_contact_intent_raw_hit_counts = [];
     debug.post_search_contact_intent_results_count = 0;
 
-    const seedForContact =
+    let seedForContact =
       (seed.seed_name && String(seed.seed_name).trim()) ||
-      (Array.isArray(item.merged_company_name_candidates) && item.merged_company_name_candidates[0]
-        ? String(item.merged_company_name_candidates[0]).trim()
+      (Array.isArray(itemEnriched.merged_company_name_candidates) &&
+      itemEnriched.merged_company_name_candidates[0]
+        ? String(itemEnriched.merged_company_name_candidates[0]).trim()
         : '') ||
-      primaryLeadName(item) ||
+      primaryLeadName(itemEnriched) ||
       '';
+    if (
+      lensHints.companyNameGuess &&
+      lensHints.confidence === 'high' &&
+      String(lensHints.companyNameGuess).trim().length >= 3
+    ) {
+      seedForContact = String(lensHints.companyNameGuess).trim();
+    }
 
     if (officialDom) {
       const { rows: scrapeRows, sources_used: scrapeSources } = await scrapeOfficialWebsiteHttpRows(
@@ -3346,7 +4579,7 @@ return (async () => {
     };
 
     return {
-      json: buildEnrichmentOutput(item, merged, {
+      json: buildEnrichmentOutput(itemEnriched, merged, {
         status,
         queriesUsed: allQueriesUsed,
         debug,
@@ -3354,17 +4587,17 @@ return (async () => {
       }),
     };
   } catch (err) {
-    const base = emptySignals(item);
+    const base = emptySignals(itemEnriched);
     return {
       json: {
-        ...item,
+        ...itemEnriched,
         candidate_enrichment_version: ENRICH_CANDIDATE_VERSION,
         candidate_enrichment_status: 'error',
         candidate_enrichment_queries_used: [],
         candidate_enrichment_debug: { fatal: String(err.message || err) },
         candidate_enrichment_result: {
           ...base,
-          candidate_name: primaryLeadName(item) || null,
+          candidate_name: primaryLeadName(itemEnriched) || null,
           enrichment_confidence: 0,
           enrichment_confidence_level: 'none',
           sources_used: [],
